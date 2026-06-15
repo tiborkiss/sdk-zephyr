@@ -120,6 +120,13 @@ void bt_tx_irq_raise(void);
 static void rx_work_handler(struct k_work *work);
 static K_WORK_DEFINE(rx_work, rx_work_handler);
 #if defined(CONFIG_BT_RECV_WORKQ_BT)
+/* Counts rx_queue_put() calls that arrived while rx_work was already
+ * K_WORK_RUNNING.  Submitting to bt_workq while bt_workq is running races
+ * with the work_queue_main k_yield transient window (qnode_dlist.prev=NULL)
+ * exactly as in ipc_rpmsg_static_vrings mbox_callback.  Guard and drain
+ * in-place instead of re-submitting.  See docs/BT_WORKQ_CRASH.md.
+ */
+static atomic_t rx_pending;
 static struct k_work_q bt_workq;
 static K_KERNEL_STACK_DEFINE(rx_thread_stack, CONFIG_BT_RX_STACK_SIZE);
 #endif /* CONFIG_BT_RECV_WORKQ_BT */
@@ -4436,7 +4443,18 @@ static void rx_queue_put(struct net_buf *buf)
 #if defined(CONFIG_BT_RECV_WORKQ_SYS)
 	const int err = k_work_submit(&rx_work);
 #elif defined(CONFIG_BT_RECV_WORKQ_BT)
-	const int err = k_work_submit_to_queue(&bt_workq, &rx_work);
+	/* Guard: if rx_work is already running, record the missed submit.
+	 * rx_work_handler drains rx_pending in a loop so no re-submission
+	 * from within the running item is needed (avoids the k_yield race).
+	 */
+	int err;
+
+	if (k_work_busy_get(&rx_work) & K_WORK_RUNNING) {
+		atomic_inc(&rx_pending);
+		err = 0;
+	} else {
+		err = k_work_submit_to_queue(&bt_workq, &rx_work);
+	}
 #endif /* CONFIG_BT_RECV_WORKQ_SYS */
 	if (err < 0) {
 		LOG_ERR("Could not submit rx_work: %d", err);
@@ -4615,22 +4633,46 @@ static void rx_work_handler(struct k_work *work)
 		break;
 	}
 
-	/* Schedule the work handler to be executed again if there are
-	 * additional items in the queue. This allows for other users of the
-	 * work queue to get a chance at running, which wouldn't be possible if
-	 * we used a while() loop with a k_yield() statement.
+	/* Drain all queued HCI buffers in-place rather than re-submitting.
+	 * Re-submitting rx_work while it is K_WORK_RUNNING races with the
+	 * work_queue_main k_yield transient window (qnode_dlist.prev=NULL)
+	 * → FATAL ERROR 19 MMFAR=0x0.  Loop here instead: process one buffer
+	 * per iteration, also consuming any rx_pending counts that arrived via
+	 * the guarded rx_queue_put path, until both queues are drained.
+	 * Cap at 64 to bound worst-case latency per work-item execution.
 	 */
-	if (!sys_slist_is_empty(&bt_dev.rx_queue)) {
+#if defined(CONFIG_BT_RECV_WORKQ_BT)
+	for (int _drain = 0; _drain < 64; _drain++) {
+		/* Consume any ISR/thread pending counter first */
+		atomic_set(&rx_pending, 0);
 
-#if defined(CONFIG_BT_RECV_WORKQ_SYS)
-		err = k_work_submit(&rx_work);
-#elif defined(CONFIG_BT_RECV_WORKQ_BT)
-		err = k_work_submit_to_queue(&bt_workq, &rx_work);
+		buf = net_buf_slist_get(&bt_dev.rx_queue);
+		if (!buf) {
+			break;
+		}
+
+		type = net_buf_pull_u8(buf);
+		switch (type) {
+#if defined(CONFIG_BT_CONN)
+		case BT_HCI_H4_ACL:
+			hci_acl(buf);
+			break;
 #endif
-		if (err < 0) {
-			LOG_ERR("Could not submit rx_work: %d", err);
+#if defined(CONFIG_BT_ISO)
+		case BT_HCI_H4_ISO:
+			hci_iso(buf);
+			break;
+#endif
+		case BT_HCI_H4_EVT:
+			hci_event(buf);
+			break;
+		default:
+			LOG_ERR("Unknown buf type %u", type);
+			net_buf_unref(buf);
+			break;
 		}
 	}
+#endif /* CONFIG_BT_RECV_WORKQ_BT */
 }
 
 #if defined(CONFIG_BT_TESTING)

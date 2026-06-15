@@ -493,10 +493,28 @@ void bt_conn_recv(struct bt_conn *conn, struct net_buf *buf, uint8_t flags)
 	/* Make sure we notify any pending TX callbacks before processing
 	 * new data for this connection.
 	 *
-	 * Always do so from the same context for sanity. In this case that will
-	 * be either a dedicated Bluetooth connection TX workqueue or system workqueue.
+	 * PATCH (bl5340-combridge): pass wait_for_completion=false instead of
+	 * true to prevent a use-after-free crash on the BT RX workqueue.
+	 *
+	 * With wait=true, bt_conn_tx_notify() calls k_work_flush() which
+	 * allocates a z_work_flusher as a LOCAL VARIABLE on the bt_workq stack
+	 * and submits flusher.work to the tx-notify queue.  Under rapid L2CAP
+	 * CoC data flow, a second bt_conn_recv() call arrives on bt_workq while
+	 * the first flusher.work is still queued.  By the time the tx-notify
+	 * queue dequeues it, bt_workq has already freed and reused the stack
+	 * frame.  The tx-notify queue reads a garbage handler pointer
+	 * (= &slice_timeouts BSS) and crashes with ZEPHYR FATAL ERROR 20
+	 * (Instruction Access Violation).
+	 *
+	 * With wait=false, tx_complete_work is still submitted (TX callbacks
+	 * still fire asynchronously) but k_work_flush() is never called, so
+	 * no stack-allocated sync object is created.  The L2CAP CoC data flow
+	 * does not depend on synchronous TX notification ordering.
+	 *
+	 * Upstream fix: change the wait_for_completion argument to false, or
+	 * allocate z_work_flusher from a non-stack region.
 	 */
-	bt_conn_tx_notify(conn, true);
+	bt_conn_tx_notify(conn, false);
 
 	LOG_DBG("handle %u len %u flags %02x", conn->handle, buf->len, flags);
 
