@@ -493,28 +493,26 @@ void bt_conn_recv(struct bt_conn *conn, struct net_buf *buf, uint8_t flags)
 	/* Make sure we notify any pending TX callbacks before processing
 	 * new data for this connection.
 	 *
-	 * PATCH (bl5340-combridge): pass wait_for_completion=false instead of
-	 * true to prevent a use-after-free crash on the BT RX workqueue.
+	 * Always do so from the same context for sanity. In this case that will
+	 * be either a dedicated Bluetooth connection TX workqueue or system workqueue.
 	 *
-	 * With wait=true, bt_conn_tx_notify() calls k_work_flush() which
-	 * allocates a z_work_flusher as a LOCAL VARIABLE on the bt_workq stack
-	 * and submits flusher.work to the tx-notify queue.  Under rapid L2CAP
-	 * CoC data flow, a second bt_conn_recv() call arrives on bt_workq while
-	 * the first flusher.work is still queued.  By the time the tx-notify
-	 * queue dequeues it, bt_workq has already freed and reused the stack
-	 * frame.  The tx-notify queue reads a garbage handler pointer
-	 * (= &slice_timeouts BSS) and crashes with ZEPHYR FATAL ERROR 20
-	 * (Instruction Access Violation).
-	 *
-	 * With wait=false, tx_complete_work is still submitted (TX callbacks
-	 * still fire asynchronously) but k_work_flush() is never called, so
-	 * no stack-allocated sync object is created.  The L2CAP CoC data flow
-	 * does not depend on synchronous TX notification ordering.
-	 *
-	 * Upstream fix: change the wait_for_completion argument to false, or
-	 * allocate z_work_flusher from a non-stack region.
+	 * Skip the call if tx_complete_work is already pending: an in-flight
+	 * execution is already queued and will process the callbacks.  Calling
+	 * bt_conn_tx_notify() when the work is already pending would call
+	 * k_work_flush() with a second stack-local z_work_flusher at the same
+	 * stack address as the first one, because bt_conn_recv() runs on
+	 * bt_workq and the same stack frame may be reused for the next call
+	 * before the target queue drains the first flusher.  The target queue
+	 * would then dereference an overwritten handler pointer and crash with
+	 * FATAL ERROR 20 (Instruction Access Violation, PC in SRAM).
 	 */
-	bt_conn_tx_notify(conn, false);
+#if defined(CONFIG_BT_CONN_TX)
+	if (!k_work_is_pending(&conn->tx_complete_work)) {
+		bt_conn_tx_notify(conn, true);
+	}
+#else
+	bt_conn_tx_notify(conn, true);
+#endif
 
 	LOG_DBG("handle %u len %u flags %02x", conn->handle, buf->len, flags);
 
