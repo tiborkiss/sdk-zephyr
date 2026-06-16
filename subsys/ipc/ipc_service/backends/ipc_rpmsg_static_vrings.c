@@ -66,8 +66,8 @@ struct backend_data_t {
 	/* Counts mbox callbacks that arrived while mbox_work was already
 	 * running (K_WORK_RUNNING set).  Incrementing an atomic from ISR is
 	 * safe.  mbox_callback_process checks this after draining the vring
-	 * and re-submits itself if non-zero, so no notification is lost while
-	 * also avoiding the scheduler-transient-state crash path.
+	 * and processes any accumulated events in-place, so no notification
+	 * is lost while avoiding the scheduler-transient-state crash path.
 	 */
 	atomic_t mbox_pending;
 
@@ -380,9 +380,9 @@ static void mbox_callback(const struct device *instance, uint32_t channel,
 	 * scheduler window where qnode_dlist.prev is NULL → MMFAR=0x0 crash.
 	 *
 	 * Instead of dropping the notification, increment mbox_pending so
-	 * mbox_callback_process will re-submit itself from thread context
-	 * (safe — the thread is fully scheduled at that point) after draining
-	 * the current vring batch.
+	 * mbox_callback_process will process accumulated events in-place
+	 * after draining the current vring batch.  No re-submission is done
+	 * from within the running work item.
 	 *
 	 * k_work_busy_get() is safe to call from ISR (it only reads atomic
 	 * flags under a spinlock that masks IRQs, which is a no-op inside an
