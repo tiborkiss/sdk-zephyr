@@ -30,6 +30,237 @@ extern struct k_thread *pending_current;
 
 struct k_spinlock _sched_spinlock;
 
+/* Diagnostic counter incremented by z_priq_simple_yield() (priority_q.h) when
+ * the running thread's run-queue node is found unexpectedly unlinked at yield
+ * time.  Non-zero indicates the scheduler reached the zephyr #101296 crash
+ * state and the guard recovered instead of dereferencing NULL.  Exposed
+ * (non-static) so it can be inspected from a debugger or a runtime probe.
+ */
+uint32_t z_sched_yield_unlinked;
+
+/* Companion counter for z_priq_simple_remove() (priority_q.h): the common
+ * run-queue/wait-queue dequeue choke point.  Non-zero means a thread was
+ * dequeued whose dlist node was already unlinked (state-flag/list desync).
+ */
+uint32_t z_sched_remove_unlinked;
+
+/* Forensic capture of the first few desync events, so the exact mechanism can
+ * be read back (e.g. over JLink) without needing console output.  Filled by
+ * z_sched_desync_capture() from the priority_q.h remove guard.
+ */
+struct z_sched_desync_info z_sched_desync[Z_SCHED_DESYNC_SLOTS];
+uint32_t z_sched_desync_n;
+
+void z_sched_desync_capture(struct k_thread *thread, void *caller)
+{
+	uint32_t i = z_sched_desync_n;
+
+	if (i >= Z_SCHED_DESYNC_SLOTS) {
+		return;
+	}
+	z_sched_desync_n = i + 1;
+
+	z_sched_desync[i].caller = caller;
+	z_sched_desync[i].thread = thread;
+	z_sched_desync[i].thread_state = thread->base.thread_state;
+	z_sched_desync[i].pended_on = thread->base.pended_on;
+	z_sched_desync[i].qnode_next = thread->base.qnode_dlist.next;
+	z_sched_desync[i].qnode_prev = thread->base.qnode_dlist.prev;
+#ifdef CONFIG_THREAD_NAME
+	for (int k = 0; k < (int)sizeof(z_sched_desync[i].name) - 1; k++) {
+		z_sched_desync[i].name[k] = thread->name[k];
+	}
+#endif
+}
+
+/* ---- Desync CREATION detector ----------------------------------------------
+ * The capture above records where the desync is TRIPPED OVER (a dequeue of an
+ * already-unlinked node).  This records where the desync is first CREATED: the
+ * moment a thread is observed marked _THREAD_QUEUED while its run-queue node is
+ * NOT linked.  Each scheduler mutation point that could create that state calls
+ * z_sched_desync_check() with a distinct site id.  The first violating site
+ * pinpoints the offending code path; if no site ever fires but the trip guard
+ * still fires, the corruption is external (memory overwrite), not scheduler
+ * logic.
+ */
+struct z_sched_desync_create z_sched_desync_create[Z_SCHED_DESYNC_SLOTS];
+uint32_t z_sched_desync_create_n;
+uint32_t z_sched_desync_site[8];   /* per-site hit counts (uncapped) */
+
+static void z_sched_desync_record(struct k_thread *thread, uint32_t site, void *caller)
+{
+	if (site < 8) {
+		z_sched_desync_site[site]++;
+	}
+
+	uint32_t i = z_sched_desync_create_n;
+
+	if (i >= Z_SCHED_DESYNC_SLOTS) {
+		return;
+	}
+	z_sched_desync_create_n = i + 1;
+
+	z_sched_desync_create[i].caller = caller;
+	z_sched_desync_create[i].thread = thread;
+	z_sched_desync_create[i].site = site;
+	z_sched_desync_create[i].thread_state = thread->base.thread_state;
+	z_sched_desync_create[i].qnode_next = thread->base.qnode_dlist.next;
+	z_sched_desync_create[i].qnode_prev = thread->base.qnode_dlist.prev;
+#ifdef CONFIG_THREAD_NAME
+	for (int k = 0; k < (int)sizeof(z_sched_desync_create[i].name) - 1; k++) {
+		z_sched_desync_create[i].name[k] = thread->name[k];
+	}
+#endif
+}
+
+void z_sched_desync_check(struct k_thread *thread, uint32_t site, void *caller)
+{
+	if (!z_is_thread_queued(thread) ||
+	    sys_dnode_is_linked(&thread->base.qnode_dlist)) {
+		return; /* invariant holds: queued => linked */
+	}
+
+	z_sched_desync_record(thread, site, caller);
+}
+
+void z_sched_desync_check2(struct k_thread *thread, uint32_t site, void *caller)
+{
+	/* Caller has already verified the anomaly condition; record it. */
+	z_sched_desync_record(thread, site, caller);
+}
+
+/* Captures when z_sched_wake() finds an already-QUEUED thread referenced by a
+ * wait queue -- the first stale reference that ultimately creates the desync.
+ * Records the wait_q address so we can identify which queue is at fault.
+ */
+struct z_sched_wake_anomaly_rec {
+	void *wait_q;
+	void *thread;
+	void *caller;
+	uint32_t thread_state;
+};
+struct z_sched_wake_anomaly_rec z_sched_wake_anomaly[Z_SCHED_DESYNC_SLOTS];
+uint32_t z_sched_wake_anomaly_n;
+
+static void z_sched_wake_anomaly_capture(void *wait_q, struct k_thread *thread,
+					 void *caller)
+{
+	uint32_t i = z_sched_wake_anomaly_n;
+
+	if (i >= Z_SCHED_DESYNC_SLOTS) {
+		return;
+	}
+	z_sched_wake_anomaly_n = i + 1;
+	z_sched_wake_anomaly[i].wait_q = wait_q;
+	z_sched_wake_anomaly[i].thread = thread;
+	z_sched_wake_anomaly[i].caller = caller;
+	z_sched_wake_anomaly[i].thread_state = thread->base.thread_state;
+}
+
+/* ---- notifyq list-level tracer --------------------------------------------
+ * Records the wait-queue (notifyq) head/tail and the thread's qnode links
+ * around each pend and wake of the *target* thread (set to the first thread
+ * that hits the z_sched_wake anomaly).  Lets us see the exact list operation
+ * that leaves the notifyq referencing an already-woken node.
+ * evt: 1=PEND(after add) 2=WAKE(before unpend) 3=WAKE(after unpend)
+ *      4=WAKE(after ready) 5=READY(any path) 6=PEND(entry, before unready)
+ *      7=PEND(return from z_swap): the resumed thread's pended_on/state and
+ *        the z_swap() return value (swap_ret). swap_ret == -EAGAIN (-11) means
+ *        arch_swap() returned the default with no thread_return_value_set(),
+ *        i.e. the thread resumed WITHOUT being woken through the normal ready
+ *        path -- the SWAP_NONATOMIC resume-while-pended we are hunting.
+ */
+struct z_nq_event {
+	uint32_t evt;
+	uint32_t state;
+	void *thread;
+	void *wait_q;
+	void *wq_head;
+	void *wq_tail;
+	void *node_next;
+	void *node_prev;
+	void *pended_on;
+	void *caller;
+	int32_t swap_ret;   /* evt 7 only: z_swap() return value at resume */
+};
+struct z_nq_event z_nq_trace[96];
+uint32_t z_nq_trace_n;          /* total events recorded (monotonic) */
+void *z_nq_target;
+uint32_t z_nq_frozen;
+uint32_t z_nq_freeze_after;     /* >0: record this many more events, then freeze */
+uint32_t z_fix1_hits;           /* FIX #1: times a thread was pended on a 2nd wait_q while still on the 1st */
+
+static void z_nq_rec_c(uint32_t evt, struct k_thread *thread, _wait_q_t *wait_q,
+		       int swap_ret, void *caller)
+{
+	if (z_nq_frozen || z_nq_target == NULL || (void *)thread != z_nq_target) {
+		return;
+	}
+
+	/* Circular ring: always keep the most recent ARRAY_SIZE() events, so
+	 * that when the first stale-reference use is detected we still hold the
+	 * pend/wake events that led up to (and created) it. z_nq_trace_n is the
+	 * monotonic total; the live write slot is z_nq_trace_n % ARRAY_SIZE().
+	 */
+	uint32_t i = z_nq_trace_n % ARRAY_SIZE(z_nq_trace);
+
+	z_nq_trace_n++;
+
+	sys_dlist_t *wq = (wait_q != NULL) ? &wait_q->waitq : NULL;
+
+	z_nq_trace[i].evt = evt;
+	z_nq_trace[i].state = thread->base.thread_state;
+	z_nq_trace[i].thread = thread;
+	z_nq_trace[i].wait_q = wait_q;
+	z_nq_trace[i].wq_head = (wq != NULL) ? wq->head : NULL;
+	z_nq_trace[i].wq_tail = (wq != NULL) ? wq->tail : NULL;
+	z_nq_trace[i].node_next = thread->base.qnode_dlist.next;
+	z_nq_trace[i].node_prev = thread->base.qnode_dlist.prev;
+	z_nq_trace[i].pended_on = thread->base.pended_on;
+	z_nq_trace[i].caller = caller;
+	z_nq_trace[i].swap_ret = swap_ret;
+
+	/* Freeze right after the FIRST self-referential pend -- the planting:
+	 * node.next pointing at the node itself means it was appended to a wait
+	 * queue whose tail already referenced it (stale). A small tail keeps the
+	 * window centred on the lead-up (the notifyq pend, the gap wake, and the
+	 * pend onto the OTHER wait queue) rather than scrolling into the cascade.
+	 */
+	if (z_nq_freeze_after == 0U && !z_nq_frozen && evt == 1U &&
+	    thread->base.qnode_dlist.next == (void *)&thread->base.qnode_dlist) {
+		z_nq_freeze_after = 4;
+	}
+
+	/* Freeze on the FIRST resume-while-pended: z_pend_curr() returned
+	 * (evt 7) but the thread is STILL pended_on its wait queue -- the
+	 * SWAP_NONATOMIC root event we are demonstrating. This needs no
+	 * corruption to fire, so it captures cleanly with the defensive fix
+	 * enabled (the fix only corrects the state on the *next* pend, after
+	 * this event). Capture a few following events so the ring also holds
+	 * the subsequent pend-on-B and the fix's correction.
+	 */
+	if (z_nq_freeze_after == 0U && !z_nq_frozen && evt == 7U &&
+	    thread->base.pended_on != NULL) {
+		z_nq_freeze_after = 8;
+	}
+
+	/* Freeze a short while AFTER the first anomaly so the frozen ring holds
+	 * the lead-up (the planting) plus the corrupting wake and the start of
+	 * the self-perpetuation.
+	 */
+	if (z_nq_freeze_after != 0U) {
+		z_nq_freeze_after--;
+		if (z_nq_freeze_after == 0U) {
+			z_nq_frozen = 1;
+		}
+	}
+}
+
+static void z_nq_rec(uint32_t evt, struct k_thread *thread, _wait_q_t *wait_q)
+{
+	z_nq_rec_c(evt, thread, wait_q, 0, NULL);
+}
+
 /* Storage to "complete" the context switch from an invalid/incomplete thread
  * context (ex: exiting an ISR that aborted _current)
  */
@@ -108,6 +339,17 @@ static inline bool should_queue_thread(struct k_thread *thread)
 
 static ALWAYS_INLINE void queue_thread(struct k_thread *thread)
 {
+	/* Entry check: the thread's node must NOT already be linked (in a wait
+	 * queue) when we are about to mark it queued and append it to the run
+	 * queue.  If it is, queueing corrupts the wait queue and creates the
+	 * queued-while-in-waitq precondition (site 5) that z_sched_wake later
+	 * trips into the desync caught at site 3.
+	 */
+	if (sys_dnode_is_linked(&thread->base.qnode_dlist) &&
+	    !z_is_thread_queued(thread)) {
+		z_sched_desync_check2(thread, 5, __builtin_return_address(0));
+	}
+
 	z_mark_thread_as_queued(thread);
 	if (should_queue_thread(thread)) {
 		runq_add(thread);
@@ -118,6 +360,10 @@ static ALWAYS_INLINE void queue_thread(struct k_thread *thread)
 		_current_cpu->swap_ok = true;
 	}
 #endif /* CONFIG_SMP */
+	/* After queueing, the thread must be marked queued AND linked.  If it
+	 * is marked queued but unlinked, the desync was created here (site 1).
+	 */
+	z_sched_desync_check(thread, 1, __builtin_return_address(0));
 }
 
 static ALWAYS_INLINE void dequeue_thread(struct k_thread *thread)
@@ -126,6 +372,11 @@ static ALWAYS_INLINE void dequeue_thread(struct k_thread *thread)
 	if (should_queue_thread(thread)) {
 		runq_remove(thread);
 	}
+	/* After dequeue the QUEUED flag must be clear.  If it is still set
+	 * (e.g. the mark-not-queued write was lost), the desync is here
+	 * (site 4).
+	 */
+	z_sched_desync_check(thread, 4, __builtin_return_address(0));
 }
 
 /* Called out of z_swap() when CONFIG_SMP.  The current thread can
@@ -341,6 +592,12 @@ static void ready_thread(struct k_thread *thread)
 	__ASSERT_NO_MSG(arch_mem_coherent(thread));
 #endif /* CONFIG_KERNEL_COHERENCE */
 
+	/* DIAGNOSTIC: record every readying of the target, with caller, so a
+	 * wake that did NOT go through z_sched_wake (e.g. a SWAP_NONATOMIC/ISR
+	 * reschedule fixup) is still captured between a pend and the next pend.
+	 */
+	z_nq_rec_c(5, thread, NULL, 0, __builtin_return_address(0));
+
 	/* If thread is queued already, do not try and added it to the
 	 * run queue again
 	 */
@@ -532,6 +789,41 @@ static void unready_thread(struct k_thread *thread)
 /* _sched_spinlock must be held */
 static void add_to_waitq_locked(struct k_thread *thread, _wait_q_t *wait_q)
 {
+	/* DIAGNOSTIC: capture the target's pended_on BEFORE unready_thread, so
+	 * a pend onto wait_q B while still pended_on wait_q A (the stale-leaving
+	 * transition) is visible.
+	 */
+	z_nq_rec_c(6, thread, wait_q, 0, __builtin_return_address(0));
+
+	/* --------------------------------------------------------------------
+	 * SCHEDULER FIX: thread pends on a SECOND wait queue while still on the
+	 * first (CONFIG_SWAP_NONATOMIC + CONFIG_WAITQ_SIMPLE shared qnode_dlist).
+	 *
+	 * If an ISR wakes a cooperatively-pending thread during its non-atomic
+	 * arch_swap(), the thread can resume execution while still pended_on (and
+	 * linked in) its wait queue, then pend on a different one. unready_thread()
+	 * below clears only the RUN queue (z_is_thread_queued()), so the shared
+	 * node would be relinked into the new wait queue while the old queue's
+	 * head/tail dangle at it -> later sys_dlist_remove() NULL deref crash.
+	 *
+	 * TWO POSSIBLE FIXES (to be decided in PR review):
+	 *   A. DEFENSIVE (this): unpend the thread from its current wait queue
+	 *      before adding it to the new one. Local, minimal, low risk; also a
+	 *      safety net for any other caller that breaks the same invariant.
+	 *   B. ROOT: make the SWAP_NONATOMIC / pending_current reconciliation fully
+	 *      unpend a thread woken during its own non-atomic swap, so it never
+	 *      resumes with pended_on != NULL. Fixes the origin but is
+	 *      arch/scheduler-internal with a larger blast radius.
+	 * A and B are compatible; A remains a cheap safety net even if B lands.
+	 * In normal operation pended_on is always NULL here (a thread pends itself
+	 * via z_pend_curr(_current)), so this branch is a no-op except in the race.
+	 * ------------------------------------------------------------------ */
+	if (thread->base.pended_on != NULL) {
+		z_fix1_hits++;   /* diagnostic counter; remove before shipping */
+		unpend_thread_no_timeout(thread);
+		z_abort_thread_timeout(thread);   /* drop the stale pend's timeout too */
+	}
+
 	unready_thread(thread);
 	z_mark_thread_as_pending(thread);
 
@@ -540,6 +832,7 @@ static void add_to_waitq_locked(struct k_thread *thread, _wait_q_t *wait_q)
 	if (wait_q != NULL) {
 		thread->base.pended_on = wait_q;
 		_priq_wait_add(&wait_q->waitq, thread);
+		z_nq_rec(1, thread, wait_q);   /* PEND: after add to wait queue */
 	}
 }
 
@@ -636,7 +929,18 @@ int z_pend_curr(struct k_spinlock *lock, k_spinlock_key_t key,
 	(void) k_spin_lock(&_sched_spinlock);
 	pend_locked(_current, wait_q, timeout);
 	k_spin_release(lock);
-	return z_swap(&_sched_spinlock, key);
+
+	int z_pend_curr_ret = z_swap(&_sched_spinlock, key);
+
+	/* DIAGNOSTIC: the target thread has just resumed from its pend on
+	 * wait_q. Record pended_on/state/swap_ret here so the gap between
+	 * "pended on A" (evt 1) and "pends on B" (evt 6) is no longer a black
+	 * box. If pended_on still == wait_q and swap_ret == -EAGAIN, the thread
+	 * resumed WITHOUT a normal wake (the SWAP_NONATOMIC resume-while-pended).
+	 */
+	z_nq_rec_c(7, _current, wait_q, z_pend_curr_ret, __builtin_return_address(0));
+
+	return z_pend_curr_ret;
 }
 
 struct k_thread *z_unpend1_no_timeout(_wait_q_t *wait_q)
@@ -1477,13 +1781,36 @@ bool z_sched_wake(_wait_q_t *wait_q, int swap_retval, void *swap_data)
 	K_SPINLOCK(&_sched_spinlock) {
 		thread = _priq_wait_best(&wait_q->waitq);
 
+		if (thread != NULL && z_is_thread_queued(thread)) {
+			/* This wait queue references a thread that is already
+			 * QUEUED (woken/re-queued).  Capture it: this is the
+			 * stale reference that creates the SITE 3 desync.
+			 */
+			z_sched_wake_anomaly_capture(wait_q, thread,
+						     __builtin_return_address(0));
+			if (z_nq_target == NULL) {
+				z_nq_target = thread; /* fallback if not pre-armed */
+			}
+			/* First stale-reference *use*: the planting already
+			 * happened in the events now held in the circular ring.
+			 * Record a few more (the corrupting wake + start of the
+			 * self-perpetuation) then freeze.
+			 */
+			if (z_nq_freeze_after == 0U && !z_nq_frozen) {
+				z_nq_freeze_after = 24;
+			}
+		}
+
 		if (thread != NULL) {
 			z_thread_return_value_set_with_data(thread,
 							    swap_retval,
 							    swap_data);
+			z_nq_rec(2, thread, wait_q);   /* WAKE: before unpend */
 			unpend_thread_no_timeout(thread);
+			z_nq_rec(3, thread, wait_q);   /* WAKE: after unpend */
 			z_abort_thread_timeout(thread);
 			ready_thread(thread);
+			z_nq_rec(4, thread, wait_q);   /* WAKE: after ready_thread */
 			ret = true;
 		}
 	}

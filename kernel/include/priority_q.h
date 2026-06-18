@@ -117,17 +117,105 @@ static ALWAYS_INLINE void z_priq_simple_add(sys_dlist_t *pq, struct k_thread *th
 	sys_dlist_append(pq, &thread->base.qnode_dlist);
 }
 
+/* Diagnostic counters (defined in kernel/sched.c) incremented when a scheduler
+ * guard recovers from an already-unlinked thread node instead of dereferencing
+ * NULL.  See the guards below and zephyr issue #101296 for the crash class.
+ *   z_sched_yield_unlinked  - z_priq_simple_yield() (k_yield path)
+ *   z_sched_remove_unlinked - z_priq_simple_remove() (run/wait dequeue path)
+ */
+extern uint32_t z_sched_yield_unlinked;
+extern uint32_t z_sched_remove_unlinked;
+
+/* Forensic capture of the desync context (kernel/sched.c). */
+#define Z_SCHED_DESYNC_SLOTS 16
+struct z_sched_desync_info {
+	void *caller;
+	void *thread;
+	void *pended_on;
+	void *qnode_next;
+	void *qnode_prev;
+	uint32_t thread_state;
+	char name[8];
+};
+extern struct z_sched_desync_info z_sched_desync[Z_SCHED_DESYNC_SLOTS];
+extern uint32_t z_sched_desync_n;
+void z_sched_desync_capture(struct k_thread *thread, void *caller);
+
+/* Desync CREATION detector (kernel/sched.c): records where the
+ * queued-but-unlinked state is first created (vs where it is tripped over).
+ * site ids: 1=queue_thread end, 2=z_priq_simple_yield end,
+ *           3=z_priq_simple_remove end, 4=dequeue_thread end.
+ */
+struct z_sched_desync_create {
+	void *caller;
+	void *thread;
+	uint32_t site;
+	uint32_t thread_state;
+	void *qnode_next;
+	void *qnode_prev;
+	char name[8];
+};
+extern struct z_sched_desync_create z_sched_desync_create[Z_SCHED_DESYNC_SLOTS];
+extern uint32_t z_sched_desync_create_n;
+void z_sched_desync_check(struct k_thread *thread, uint32_t site, void *caller);
+void z_sched_desync_check2(struct k_thread *thread, uint32_t site, void *caller);
+
 static ALWAYS_INLINE void z_priq_simple_remove(sys_dlist_t *pq, struct k_thread *thread)
 {
 	ARG_UNUSED(pq);
 
+	/* Guard against removing an already-unlinked node.  With
+	 * CONFIG_WAITQ_SIMPLE this function backs both _priq_run_remove and
+	 * _priq_wait_remove, so it is the common choke point for thread
+	 * dequeues.  The _THREAD_QUEUED / pended_on state and the dlist linkage
+	 * can desync: callers such as unready_thread() and
+	 * unpend_thread_no_timeout() check the state flag, find it set, and
+	 * remove here even though the node's prev/next are already NULL.
+	 * sys_dlist_remove() would then dereference NULL (FATAL ERROR 19,
+	 * MMFAR=0x0; same crash class as zephyr #101296, run/wait path).  The
+	 * node is already out of the list, so simply skip the remove.
+	 */
+	if (!sys_dnode_is_linked(&thread->base.qnode_dlist)) {
+		z_sched_remove_unlinked++;
+		z_sched_desync_capture(thread, __builtin_return_address(0));
+		return;
+	}
+
 	sys_dlist_remove(&thread->base.qnode_dlist);
+
+	/* After a legitimate remove the thread must no longer be marked
+	 * _THREAD_QUEUED.  If it still is, this remove ran on a thread that was
+	 * flagged queued via a path that did not clear the flag -- the desync
+	 * is being created right here (site 3).
+	 */
+	z_sched_desync_check(thread, 3, __builtin_return_address(0));
 }
 
+/* Diagnostic counter: number of times z_priq_simple_yield() found the running
+ * thread's run-queue node already unlinked (declared above).  See the guard
+ * below and zephyr issue #101296 for the crash this prevents.
+ */
 static ALWAYS_INLINE void z_priq_simple_yield(sys_dlist_t *pq)
 {
 #ifndef CONFIG_SMP
 	sys_dnode_t *n;
+
+	/* The running thread is normally linked in the run queue here, so the
+	 * dequeue below is expected to succeed.  If a scheduler-state
+	 * inconsistency has left _current's run-queue node unlinked (next/prev
+	 * == NULL), sys_dlist_dequeue() would dereference NULL and crash
+	 * (FATAL ERROR 19, MMFAR=0x0, observed as the call chain
+	 * sys_dlist_dequeue <- z_priq_simple_yield <- z_impl_k_yield <-
+	 * work_queue_main; same signature as zephyr #101296, which PR #101297
+	 * only fixed for the meta-IRQ selection path).  Recover by re-linking
+	 * _current at the tail (it is the running thread and must stay
+	 * runnable) and skip the reorder.
+	 */
+	if (!sys_dnode_is_linked(&_current->base.qnode_dlist)) {
+		z_sched_yield_unlinked++;
+		sys_dlist_append(pq, &_current->base.qnode_dlist);
+		return;
+	}
 
 	n = sys_dlist_peek_next_no_check(pq, &_current->base.qnode_dlist);
 
