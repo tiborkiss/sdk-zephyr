@@ -532,6 +532,11 @@ static void unready_thread(struct k_thread *thread)
 /* _sched_spinlock must be held */
 static void add_to_waitq_locked(struct k_thread *thread, _wait_q_t *wait_q)
 {
+	/* A thread must not already be on a wait queue when added to a new one. */
+	__ASSERT(thread->base.pended_on == NULL,
+		 "thread %p added to wait queue while still pended on %p",
+		 thread, thread->base.pended_on);
+
 	unready_thread(thread);
 	z_mark_thread_as_pending(thread);
 
@@ -624,6 +629,8 @@ int z_pend_curr(struct k_spinlock *lock, k_spinlock_key_t key,
 	pending_current = _current;
 #endif /* CONFIG_TIMESLICING && CONFIG_SWAP_NONATOMIC */
 	__ASSERT_NO_MSG(sizeof(_sched_spinlock) == 0 || lock != &_sched_spinlock);
+	/* Must not be called from ISR context. */
+	__ASSERT_NO_MSG(!arch_is_in_isr());
 
 	/* We do a "lock swap" prior to calling z_swap(), such that
 	 * the caller's lock gets released as desired.  But we ensure

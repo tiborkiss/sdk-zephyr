@@ -118,6 +118,8 @@ static inline bool spi_context_is_slave(struct spi_context *ctx)
  * The purpose of the context lock is to synchronize the usage of the driver/hardware.
  * The driver should call this function to claim or wait for ownership of the spi resource.
  * Usually the appropriate time to call this is at the start of the transceive API implementation.
+ *
+ * May block; must not be called from ISR context.
  */
 static inline void spi_context_lock(struct spi_context *ctx,
 				    bool asynchronous,
@@ -125,6 +127,8 @@ static inline void spi_context_lock(struct spi_context *ctx,
 				    void *callback_data,
 				    const struct spi_config *spi_cfg)
 {
+	__ASSERT_NO_MSG(!k_is_in_isr());
+
 #ifdef CONFIG_MULTITHREADING
 	bool already_locked = (spi_cfg->operation & SPI_LOCK_ON) &&
 			      (k_sem_count_get(&ctx->lock) == 0) &&

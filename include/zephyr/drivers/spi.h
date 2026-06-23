@@ -191,6 +191,10 @@ extern "C" {
  * is the spi_config pointer given to the transaction API, so this same
  * config should be re-used to do another transaction or release the lock.
  *
+ * Must be set when chaining asynchronous transactions by re-arming
+ * the next transfer from the completion callback (e.g. SPI slave),
+ * as the callback runs in ISR context before the bus lock is released.
+ *
  * See @ref spi_release for how to release the  lock.
  */
 #define SPI_LOCK_ON		BIT(13)

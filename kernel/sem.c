@@ -153,6 +153,13 @@ int z_impl_k_sem_take(struct k_sem *sem, k_timeout_t timeout)
 		goto out;
 	}
 
+	/* Must not block from ISR context. */
+	if (k_is_in_isr()) {
+		k_spin_unlock(&lock, key);
+		ret = -EBUSY;
+		goto out;
+	}
+
 	SYS_PORT_TRACING_OBJ_FUNC_BLOCKING(k_sem, take, sem, timeout);
 
 	ret = z_pend_curr(&lock, key, &sem->wait_q, timeout);
